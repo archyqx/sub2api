@@ -124,6 +124,9 @@ func (s *AntigravityGatewayService) ForwardAsResponses(
 	if err != nil {
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 	}
+	if claudeRequest.MaxTokens > antigravityCompatMaxTokens {
+		claudeRequest.MaxTokens = antigravityCompatMaxTokens
+	}
 	claudeRequest.Stream = request.Stream
 	claudeBody, err := json.Marshal(claudeRequest)
 	if err != nil {
@@ -317,12 +320,16 @@ func (s *AntigravityGatewayService) buildAntigravityCompatGeminiBody(
 		if err != nil {
 			return nil, err
 		}
+		body, err = floorAntigravityCompatGeminiMaxOutputTokens(body, mappedModel)
+		if err != nil {
+			return nil, err
+		}
 		body, err = enableMixedGeminiToolInvocations(body)
 		if err != nil {
 			return nil, err
 		}
 		body = ensureGeminiFunctionCallThoughtSignatures(body)
-		includeThoughts := claudeRequest != nil && claudeRequest.Stream
+		includeThoughts := claudeRequest != nil && claudeRequest.Stream && claudeRequestRequestsCompatThoughts(claudeBody)
 		if s.settingService != nil && s.settingService.cfg != nil && s.settingService.cfg.Gateway.AntigravityGeminiOmitIncludeThoughts {
 			includeThoughts = false
 		}
@@ -340,6 +347,33 @@ func (s *AntigravityGatewayService) buildAntigravityCompatGeminiBody(
 	options := s.getClaudeTransformOptions(ctx)
 	options.EnableIdentityPatch = true
 	return antigravity.TransformClaudeToGeminiWithOptions(claudeRequest, projectID, mappedModel, options)
+}
+
+func claudeRequestRequestsCompatThoughts(claudeBody []byte) bool {
+	intent := parseClaudeThinkingIntent(claudeBody)
+	if intent.thinkingType == "enabled" || intent.thinkingType == "adaptive" {
+		return true
+	}
+	if intent.thinkingType == "disabled" {
+		return false
+	}
+	return intent.tier != "" || intent.budgetTokens > 0
+}
+
+func floorAntigravityCompatGeminiMaxOutputTokens(body []byte, mappedModel string) ([]byte, error) {
+	maxTokensResult := gjson.GetBytes(body, "generationConfig.maxOutputTokens")
+	if !maxTokensResult.Exists() || maxTokensResult.Type != gjson.Number {
+		return body, nil
+	}
+	curMax := int(maxTokensResult.Int())
+	if curMax <= 0 || float64(curMax) != maxTokensResult.Float() {
+		return body, nil
+	}
+	floored := antigravity.ApplyGeminiReasoningMinMaxOutputTokens(mappedModel, curMax)
+	if floored <= curMax {
+		return body, nil
+	}
+	return sjson.SetBytes(body, "generationConfig.maxOutputTokens", floored)
 }
 
 // enableMixedGeminiToolInvocations reconciles Antigravity v1internal tool payloads.
@@ -476,23 +510,26 @@ func (s *AntigravityGatewayService) consumeAntigravityCompatSuccess(
 	call *antigravityCompatUpstreamCall,
 	resp *http.Response,
 ) (*antigravityStreamResult, error) {
+	reqBodyBytes := len(call.geminiBody)
 	if call.request.clientStream {
 		if call.request.protocol == antigravityCompatChatCompletions {
-			return s.handleChatCompletionsStreamingFromAntigravity(
+			return s.handleChatCompletionsStreamingFromAntigravityWithBytes(
 				c,
 				resp,
 				call.request.startTime,
 				call.request.originalModel,
 				call.request.includeUsage,
+				reqBodyBytes,
 			)
 		}
-		return s.handleResponsesStreamingFromAntigravity(c, resp, call.request.startTime, call.request.originalModel)
+		return s.handleResponsesStreamingFromAntigravityWithBytes(c, resp, call.request.startTime, call.request.originalModel, reqBodyBytes)
 	}
 
+	effectiveMaxOutputTokens := extractGeminiMaxOutputTokens(call.geminiBody)
 	if call.request.protocol == antigravityCompatChatCompletions {
-		return s.handleChatCompletionsNonStreamingFromAntigravity(c, resp, call.request.startTime, call.request.originalModel)
+		return s.handleChatCompletionsNonStreamingFromAntigravityWithBytes(c, resp, call.request.startTime, call.request.originalModel, effectiveMaxOutputTokens, reqBodyBytes)
 	}
-	return s.handleResponsesNonStreamingFromAntigravity(c, resp, call.request.startTime, call.request.originalModel)
+	return s.handleResponsesNonStreamingFromAntigravityWithBytes(c, resp, call.request.startTime, call.request.originalModel, effectiveMaxOutputTokens, reqBodyBytes)
 }
 
 func (s *AntigravityGatewayService) handleAntigravityCompatHTTPError(
@@ -616,8 +653,20 @@ func (s *AntigravityGatewayService) handleChatCompletionsNonStreamingFromAntigra
 	resp *http.Response,
 	startTime time.Time,
 	originalModel string,
+	maxOutputTokens int,
 ) (*antigravityStreamResult, error) {
-	claudeResponse, result, err := s.collectClaudeStreamResponse(c, resp, startTime, originalModel)
+	return s.handleChatCompletionsNonStreamingFromAntigravityWithBytes(c, resp, startTime, originalModel, maxOutputTokens, 0)
+}
+
+func (s *AntigravityGatewayService) handleChatCompletionsNonStreamingFromAntigravityWithBytes(
+	c *gin.Context,
+	resp *http.Response,
+	startTime time.Time,
+	originalModel string,
+	maxOutputTokens int,
+	reqBodyBytes int,
+) (*antigravityStreamResult, error) {
+	claudeResponse, result, err := s.collectClaudeStreamResponseWithBytes(c, resp, startTime, originalModel, maxOutputTokens, reqBodyBytes)
 	if err != nil {
 		return nil, s.mapAntigravityCompatCollectionError(c, err)
 	}
@@ -635,8 +684,20 @@ func (s *AntigravityGatewayService) handleResponsesNonStreamingFromAntigravity(
 	resp *http.Response,
 	startTime time.Time,
 	originalModel string,
+	maxOutputTokens int,
 ) (*antigravityStreamResult, error) {
-	claudeResponse, result, err := s.collectClaudeStreamResponse(c, resp, startTime, originalModel)
+	return s.handleResponsesNonStreamingFromAntigravityWithBytes(c, resp, startTime, originalModel, maxOutputTokens, 0)
+}
+
+func (s *AntigravityGatewayService) handleResponsesNonStreamingFromAntigravityWithBytes(
+	c *gin.Context,
+	resp *http.Response,
+	startTime time.Time,
+	originalModel string,
+	maxOutputTokens int,
+	reqBodyBytes int,
+) (*antigravityStreamResult, error) {
+	claudeResponse, result, err := s.collectClaudeStreamResponseWithBytes(c, resp, startTime, originalModel, maxOutputTokens, reqBodyBytes)
 	if err != nil {
 		return nil, s.mapAntigravityCompatCollectionError(c, err)
 	}

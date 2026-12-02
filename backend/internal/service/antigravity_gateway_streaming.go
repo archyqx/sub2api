@@ -14,6 +14,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 type antigravityStreamResult struct {
@@ -115,19 +116,13 @@ func handleStreamReadError(err error, clientDisconnected bool, prefix string) (d
 }
 
 func (s *AntigravityGatewayService) handleGeminiStreamingResponse(c *gin.Context, resp *http.Response, startTime time.Time) (*antigravityStreamResult, error) {
+	return s.handleGeminiStreamingResponseWithBytes(c, resp, startTime, 0)
+}
+
+func (s *AntigravityGatewayService) handleGeminiStreamingResponseWithBytes(c *gin.Context, resp *http.Response, startTime time.Time, reqBodyBytes int) (*antigravityStreamResult, error) {
 	if upstreamResponseModelObserverFromContext(c) == nil {
 		beginUpstreamResponseModelObservation(c)
 	}
-	c.Status(resp.StatusCode)
-	c.Header("Cache-Control", "no-cache")
-	c.Header("Connection", "keep-alive")
-	c.Header("X-Accel-Buffering", "no")
-
-	contentType := resp.Header.Get("Content-Type")
-	if contentType == "" {
-		contentType = "text/event-stream; charset=utf-8"
-	}
-	c.Header("Content-Type", contentType)
 
 	flusher, ok := c.Writer.(http.Flusher)
 	if !ok {
@@ -145,6 +140,9 @@ func (s *AntigravityGatewayService) handleGeminiStreamingResponse(c *gin.Context
 	scanner.Split(newBoundedSSESplit(s.settingService.cfg, maxLineSize, nil))
 	usage := &ClaudeUsage{}
 	var firstTokenMs *int
+	var meta geminiStreamMetadataTracker
+	seenLines := 0
+	committed := false
 
 	type scanEvent struct {
 		line string
@@ -220,6 +218,18 @@ func (s *AntigravityGatewayService) handleGeminiStreamingResponse(c *gin.Context
 	lastDataAt := time.Now()
 
 	cw := newAntigravityClientWriter(c.Writer, flusher, "antigravity gemini")
+	cw.beforeFirstWrite = func() {
+		committed = true
+		c.Header("Cache-Control", "no-cache")
+		c.Header("Connection", "keep-alive")
+		c.Header("X-Accel-Buffering", "no")
+		contentType := resp.Header.Get("Content-Type")
+		if contentType == "" {
+			contentType = "text/event-stream; charset=utf-8"
+		}
+		c.Header("Content-Type", contentType)
+		c.Status(resp.StatusCode)
+	}
 
 	// 仅发送一次错误事件，避免多次写入导致协议混乱
 	errorEventSent := false
@@ -228,6 +238,8 @@ func (s *AntigravityGatewayService) handleGeminiStreamingResponse(c *gin.Context
 			return
 		}
 		errorEventSent = true
+		cw.prepareFirstWrite()
+		MarkResponseCommitted(c)
 		_, _ = fmt.Fprintf(c.Writer, "event: error\ndata: {\"error\":\"%s\"}\n\n", reason)
 		flusher.Flush()
 	}
@@ -240,6 +252,27 @@ func (s *AntigravityGatewayService) handleGeminiStreamingResponse(c *gin.Context
 				queueBudget.release(len(ev.line))
 			}
 			if !ok {
+				if !committed && !cw.Disconnected() {
+					emptyReason := classifyAntigravityEmptyStreamReason(meta.finishReason, meta.blockReason, 0, 0)
+					logger.LegacyPrintf(
+						"service.antigravity_gateway",
+						"[antigravity-Gemini-Stream] empty stream before first data (empty_reason=%s lines=%d finish_reason=%q block_reason=%q prompt_tokens=%d elapsed_ms=%d), triggering failover",
+						emptyReason,
+						seenLines,
+						meta.finishReason,
+						meta.blockReason,
+						meta.promptTokenCount(),
+						time.Since(startTime).Milliseconds(),
+					)
+					return nil, newAntigravityEmptyStreamFailoverErrorWithContext(
+						meta.finishReason,
+						meta.blockReason,
+						seenLines,
+						meta.promptTokenCount(),
+						reqBodyBytes,
+						time.Since(startTime),
+					)
+				}
 				return &antigravityStreamResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: cw.Disconnected()}, nil
 			}
 			if ev.err != nil {
@@ -250,6 +283,23 @@ func (s *AntigravityGatewayService) handleGeminiStreamingResponse(c *gin.Context
 					logger.LegacyPrintf("service.antigravity_gateway", "SSE line too long (antigravity): max_size=%d error=%v", maxLineSize, ev.err)
 					sendErrorEvent("response_too_large")
 					return &antigravityStreamResult{usage: usage, firstTokenMs: firstTokenMs}, ev.err
+				}
+				if !committed {
+					logger.LegacyPrintf(
+						"service.antigravity_gateway",
+						"[antigravity-Gemini-Stream] read error before first data (lines=%d error=%v elapsed_ms=%d), triggering failover",
+						seenLines,
+						ev.err,
+						time.Since(startTime).Milliseconds(),
+					)
+					return nil, newAntigravityEmptyStreamFailoverErrorWithContext(
+						meta.finishReason,
+						meta.blockReason,
+						seenLines,
+						meta.promptTokenCount(),
+						reqBodyBytes,
+						time.Since(startTime),
+					)
 				}
 				sendErrorEvent("stream_read_error")
 				return nil, ev.err
@@ -264,6 +314,9 @@ func (s *AntigravityGatewayService) handleGeminiStreamingResponse(c *gin.Context
 				needsEventSeparator = false
 				payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
 				if payload == "" || payload == "[DONE]" {
+					if !committed {
+						continue
+					}
 					cw.Fprintf("%s\n", line)
 					continue
 				}
@@ -280,6 +333,8 @@ func (s *AntigravityGatewayService) handleGeminiStreamingResponse(c *gin.Context
 				}
 				var parsed map[string]any
 				if json.Unmarshal(inner, &parsed) == nil {
+					seenLines++
+					meta.observe(parsed)
 					// Check for MALFORMED_FUNCTION_CALL
 					if candidates, ok := parsed["candidates"].([]any); ok && len(candidates) > 0 {
 						if cand, ok := candidates[0].(map[string]any); ok {
@@ -300,19 +355,20 @@ func (s *AntigravityGatewayService) handleGeminiStreamingResponse(c *gin.Context
 					firstTokenMs = &ms
 				}
 
+				committed = true
 				cw.Fprintf("data: %s\n\n", payload)
 				continue
 			}
 
 			// 保留透传帧的空行。重写的 data 帧已带分隔符，重复空行会破坏部分客户端的解析。
 			if trimmed == "" {
-				if needsEventSeparator {
+				if committed && needsEventSeparator {
 					cw.Fprintf("\n")
 					needsEventSeparator = false
 				}
 				continue
 			}
-			if rejectComments && strings.HasPrefix(trimmed, ":") {
+			if !committed || (rejectComments && strings.HasPrefix(trimmed, ":")) {
 				continue
 			}
 
@@ -329,10 +385,23 @@ func (s *AntigravityGatewayService) handleGeminiStreamingResponse(c *gin.Context
 				return &antigravityStreamResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, nil
 			}
 			logger.LegacyPrintf("service.antigravity_gateway", "Stream data interval timeout (antigravity)")
+			if !committed {
+				return nil, newAntigravityEmptyStreamFailoverErrorWithContext(
+					meta.finishReason,
+					meta.blockReason,
+					seenLines,
+					meta.promptTokenCount(),
+					reqBodyBytes,
+					time.Since(startTime),
+				)
+			}
 			sendErrorEvent("stream_timeout")
 			return &antigravityStreamResult{usage: usage, firstTokenMs: firstTokenMs}, fmt.Errorf("stream data interval timeout")
 
 		case <-keepaliveCh:
+			if !committed {
+				continue
+			}
 			if cw.Disconnected() {
 				continue
 			}
@@ -352,6 +421,10 @@ func (s *AntigravityGatewayService) handleGeminiStreamingResponse(c *gin.Context
 // handleGeminiStreamToNonStreaming 读取上游流式响应，合并为非流式响应返回给客户端
 // Gemini 流式响应是增量的，需要累积所有 chunk 的内容
 func (s *AntigravityGatewayService) handleGeminiStreamToNonStreaming(c *gin.Context, resp *http.Response, startTime time.Time) (*antigravityStreamResult, error) {
+	return s.handleGeminiStreamToNonStreamingWithConfig(c, resp, startTime, 0, 0)
+}
+
+func (s *AntigravityGatewayService) handleGeminiStreamToNonStreamingWithConfig(c *gin.Context, resp *http.Response, startTime time.Time, maxOutputTokens, reqBodyBytes int) (*antigravityStreamResult, error) {
 	if upstreamResponseModelObserverFromContext(c) == nil {
 		beginUpstreamResponseModelObservation(c)
 	}
@@ -369,6 +442,8 @@ func (s *AntigravityGatewayService) handleGeminiStreamToNonStreaming(c *gin.Cont
 	var last map[string]any
 	var lastWithParts map[string]any
 	var collectedParts []map[string]any // 收集所有 parts（text、thinking、functionCall、inlineData 等）
+	var meta geminiStreamMetadataTracker
+	seenLines := 0
 
 	type scanEvent struct {
 		line string
@@ -471,6 +546,8 @@ func (s *AntigravityGatewayService) handleGeminiStreamToNonStreaming(c *gin.Cont
 				firstTokenMs = &ms
 			}
 
+			seenLines++
+			meta.observe(parsed)
 			last = parsed
 
 			// 提取 usage
@@ -509,23 +586,56 @@ func (s *AntigravityGatewayService) handleGeminiStreamToNonStreaming(c *gin.Cont
 	}
 
 returnResponse:
-	// 选择最后一个有效响应
-	finalResponse := pickGeminiCollectResult(last, lastWithParts)
-
 	// 处理空响应情况 — 触发同账号重试 + failover 切换账号
 	if last == nil && lastWithParts == nil {
 		logger.LegacyPrintf("service.antigravity_gateway", "[antigravity-Forward] warning: empty stream response (gemini non-stream), triggering failover")
-		return nil, &UpstreamFailoverError{
-			StatusCode:             http.StatusBadGateway,
-			ResponseBody:           []byte(`{"error":"empty stream response from upstream"}`),
-			RetryableOnSameAccount: true,
+		return nil, newAntigravityEmptyStreamFailoverErrorWithContext(
+			meta.finishReason,
+			meta.blockReason,
+			seenLines,
+			meta.promptTokenCount(),
+			reqBodyBytes,
+			time.Since(startTime),
+		)
+	}
+
+	if !hasSubstantiveGeminiParts(collectedParts) && len(meta.groundingMetadata) == 0 {
+		var agUsage *antigravity.ClaudeUsage
+		if usage != nil {
+			agUsage = &antigravity.ClaudeUsage{
+				InputTokens:              usage.InputTokens,
+				OutputTokens:             usage.OutputTokens,
+				CacheCreationInputTokens: usage.CacheCreationInputTokens,
+				CacheReadInputTokens:     usage.CacheReadInputTokens,
+				ImageOutputTokens:        usage.ImageOutputTokens,
+			}
+		}
+		if !isTinyMaxTokensProbeExhausted(meta.finishReason, agUsage, maxOutputTokens) {
+			logger.LegacyPrintf(
+				"service.antigravity_gateway",
+				"[antigravity-Forward] warning: empty substantive response (gemini non-stream): finish_reason=%s block_reason=%s input=%d output=%d, triggering failover",
+				meta.finishReason,
+				meta.blockReason,
+				usage.InputTokens,
+				usage.OutputTokens,
+			)
+			return nil, newAntigravityEmptyStreamFailoverErrorWithContext(
+				meta.finishReason,
+				meta.blockReason,
+				seenLines,
+				meta.promptTokenCount(),
+				reqBodyBytes,
+				time.Since(startTime),
+			)
 		}
 	}
 
-	// 将收集的所有 parts 合并到最终响应中
+	// 选择最后一个有效响应，并合并全部 parts 与尾帧元数据
+	finalResponse := pickGeminiCollectResult(last, lastWithParts)
 	if len(collectedParts) > 0 {
 		finalResponse = mergeCollectedPartsToResponse(finalResponse, collectedParts)
 	}
+	finalResponse = mergeTrailingGeminiMetadata(finalResponse, meta.usageMetadata, meta.finishReason, meta.groundingMetadata)
 
 	respBody, err := json.Marshal(finalResponse)
 	if err != nil {
@@ -534,6 +644,167 @@ returnResponse:
 	c.Data(http.StatusOK, "application/json", respBody)
 
 	return &antigravityStreamResult{usage: usage, firstTokenMs: firstTokenMs}, nil
+}
+
+func hasSubstantiveGeminiParts(parts []map[string]any) bool {
+	for _, part := range parts {
+		if part == nil {
+			continue
+		}
+		if part["functionCall"] != nil ||
+			part["functionResponse"] != nil ||
+			part["inlineData"] != nil ||
+			part["fileData"] != nil ||
+			part["executableCode"] != nil ||
+			part["codeExecutionResult"] != nil {
+			return true
+		}
+		if text, ok := part["text"].(string); ok && text != "" {
+			return true
+		}
+	}
+	return false
+}
+
+type geminiStreamMetadataTracker struct {
+	usageMetadata     map[string]any
+	finishReason      string
+	blockReason       string
+	groundingMetadata map[string]any
+}
+
+func (t *geminiStreamMetadataTracker) promptTokenCount() int64 {
+	if len(t.usageMetadata) == 0 {
+		return 0
+	}
+	switch v := t.usageMetadata["promptTokenCount"].(type) {
+	case float64:
+		return int64(v)
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return n
+		}
+	}
+	return 0
+}
+
+func (t *geminiStreamMetadataTracker) observe(parsed map[string]any) {
+	if um, ok := parsed["usageMetadata"].(map[string]any); ok && len(um) > 0 {
+		t.usageMetadata = um
+	}
+	if fr := strings.TrimSpace(extractGeminiFinishReason(parsed)); fr != "" {
+		t.finishReason = fr
+	}
+	if pf, ok := parsed["promptFeedback"].(map[string]any); ok {
+		if br, ok := pf["blockReason"].(string); ok && strings.TrimSpace(br) != "" {
+			t.blockReason = strings.TrimSpace(br)
+		}
+	}
+	if candidates, ok := parsed["candidates"].([]any); ok && len(candidates) > 0 {
+		if cand, ok := candidates[0].(map[string]any); ok {
+			if gm, ok := cand["groundingMetadata"].(map[string]any); ok && len(gm) > 0 {
+				t.groundingMetadata = gm
+			}
+		}
+	}
+}
+
+func mergeTrailingGeminiMetadata(
+	response map[string]any,
+	usageMetadata map[string]any,
+	finishReason string,
+	groundingMetadata map[string]any,
+) map[string]any {
+	if response == nil || (len(usageMetadata) == 0 && finishReason == "" && len(groundingMetadata) == 0) {
+		return response
+	}
+	result := make(map[string]any, len(response)+1)
+	for k, v := range response {
+		result[k] = v
+	}
+	if len(usageMetadata) > 0 {
+		result["usageMetadata"] = usageMetadata
+	}
+	if finishReason != "" || len(groundingMetadata) > 0 {
+		origCandidates, _ := result["candidates"].([]any)
+		candidates := make([]any, max(len(origCandidates), 1))
+		copy(candidates, origCandidates)
+		origCand, _ := candidates[0].(map[string]any)
+		cand := make(map[string]any, len(origCand)+2)
+		for k, v := range origCand {
+			cand[k] = v
+		}
+		if finishReason != "" {
+			cand["finishReason"] = finishReason
+		}
+		if len(groundingMetadata) > 0 {
+			cand["groundingMetadata"] = groundingMetadata
+		}
+		candidates[0] = cand
+		result["candidates"] = candidates
+	}
+	return result
+}
+
+const antigravityTinyMaxTokensProbeCeiling = 256
+
+func extractGeminiMaxOutputTokens(geminiBody []byte) int {
+	if len(geminiBody) == 0 {
+		return 0
+	}
+	res := gjson.GetBytes(geminiBody, "request.generationConfig.maxOutputTokens")
+	if !res.Exists() {
+		res = gjson.GetBytes(geminiBody, "generationConfig.maxOutputTokens")
+	}
+	if !res.Exists() || res.Type != gjson.Number {
+		return 0
+	}
+	val := int(res.Int())
+	if val <= 0 || float64(val) != res.Float() {
+		return 0
+	}
+	return val
+}
+
+func isTinyMaxTokensProbeExhausted(finishReason string, usage *antigravity.ClaudeUsage, maxOutputTokens int) bool {
+	if !strings.EqualFold(strings.TrimSpace(finishReason), "MAX_TOKENS") || usage == nil {
+		return false
+	}
+	if maxOutputTokens <= 0 || maxOutputTokens > antigravityTinyMaxTokensProbeCeiling {
+		return false
+	}
+	return usage.OutputTokens > 0 && usage.OutputTokens <= antigravityTinyMaxTokensProbeCeiling
+}
+
+func hasSubstantiveClaudeResponseContent(claudeResp []byte) bool {
+	content := gjson.GetBytes(claudeResp, "content")
+	if !content.Exists() || !content.IsArray() {
+		return false
+	}
+	substantive := false
+	content.ForEach(func(_, item gjson.Result) bool {
+		switch item.Get("type").String() {
+		case "tool_use":
+			substantive = true
+			return false
+		case "text":
+			if item.Get("text").String() != "" {
+				substantive = true
+				return false
+			}
+		case "thinking":
+			if item.Get("thinking").String() != "" {
+				substantive = true
+				return false
+			}
+		}
+		return true
+	})
+	return substantive
 }
 
 // getOrCreateGeminiParts 获取 Gemini 响应的 parts 结构，返回深拷贝和更新回调
@@ -771,7 +1042,11 @@ func (s *AntigravityGatewayService) writeGoogleError(c *gin.Context, status int,
 
 // collectClaudeStreamResponse 收集上游流式响应，转换为 Claude 非流式格式返回
 // 用于处理客户端非流式请求但上游只支持流式的情况
-func (s *AntigravityGatewayService) collectClaudeStreamResponse(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string) ([]byte, *antigravityStreamResult, error) {
+func (s *AntigravityGatewayService) collectClaudeStreamResponse(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string, maxOutputTokens int) ([]byte, *antigravityStreamResult, error) {
+	return s.collectClaudeStreamResponseWithBytes(c, resp, startTime, originalModel, maxOutputTokens, 0)
+}
+
+func (s *AntigravityGatewayService) collectClaudeStreamResponseWithBytes(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string, maxOutputTokens, reqBodyBytes int) ([]byte, *antigravityStreamResult, error) {
 	if upstreamResponseModelObserverFromContext(c) == nil {
 		beginUpstreamResponseModelObservation(c)
 	}
@@ -788,7 +1063,8 @@ func (s *AntigravityGatewayService) collectClaudeStreamResponse(c *gin.Context, 
 	var last map[string]any
 	var lastWithParts map[string]any
 	var collectedParts []map[string]any // 收集所有 parts（包括 text、thinking、functionCall、inlineData 等）
-	var meaningfulResponse bool
+	var meta geminiStreamMetadataTracker
+	seenLines := 0
 
 	type scanEvent struct {
 		line string
@@ -890,6 +1166,8 @@ func (s *AntigravityGatewayService) collectClaudeStreamResponse(c *gin.Context, 
 				return nil, nil, antigravity.ErrMalformedFunctionCall
 			}
 
+			seenLines++
+			meta.observe(parsed)
 			last = parsed
 
 			// 保留最后一个有 parts 的响应，并收集所有 parts
@@ -899,9 +1177,6 @@ func (s *AntigravityGatewayService) collectClaudeStreamResponse(c *gin.Context, 
 
 				// 收集所有 parts（text、thinking、functionCall、inlineData 等）
 				collectedParts = append(collectedParts, parts...)
-			}
-			if len(parts) > 0 || strings.TrimSpace(extractGeminiFinishReason(parsed)) != "" {
-				meaningfulResponse = true
 				if firstTokenMs == nil {
 					ms := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &ms
@@ -919,23 +1194,25 @@ func (s *AntigravityGatewayService) collectClaudeStreamResponse(c *gin.Context, 
 	}
 
 returnResponse:
-	// 处理空响应情况 — 触发同账号重试 + failover 切换账号
-	if !meaningfulResponse {
+	// 处理完全无有效帧的情况 — 触发同账号重试 + failover 切换账号
+	if last == nil && lastWithParts == nil {
 		logger.LegacyPrintf("service.antigravity_gateway", "[antigravity-Forward] warning: empty stream response (claude non-stream), triggering failover")
-		return nil, nil, &UpstreamFailoverError{
-			StatusCode:             http.StatusBadGateway,
-			ResponseBody:           []byte(`{"error":"empty stream response from upstream"}`),
-			RetryableOnSameAccount: true,
-		}
+		return nil, nil, newAntigravityEmptyStreamFailoverErrorWithContext(
+			meta.finishReason,
+			meta.blockReason,
+			seenLines,
+			meta.promptTokenCount(),
+			reqBodyBytes,
+			time.Since(startTime),
+		)
 	}
 
-	// 选择最后一个有效响应
+	// 选择最后一个有效响应，并合并全部 parts 与尾帧元数据（usageMetadata / finishReason / groundingMetadata）
 	finalResponse := pickGeminiCollectResult(last, lastWithParts)
-
-	// 将收集的所有 parts 合并到最终响应中
 	if len(collectedParts) > 0 {
 		finalResponse = mergeCollectedPartsToResponse(finalResponse, collectedParts)
 	}
+	finalResponse = mergeTrailingGeminiMetadata(finalResponse, meta.usageMetadata, meta.finishReason, meta.groundingMetadata)
 
 	// 序列化为 JSON（Gemini 格式）
 	geminiBody, err := json.Marshal(finalResponse)
@@ -948,6 +1225,33 @@ returnResponse:
 	if err != nil {
 		logger.LegacyPrintf("service.antigravity_gateway", "[antigravity-Forward] transform_error error=%v body=%s", err, string(geminiBody))
 		return nil, nil, fmt.Errorf("failed to parse upstream response: %w", err)
+	}
+
+	// 校验转换后的 Claude 响应是否包含实质内容（非空 text / tool_use / 非空 thinking），
+	// 防止仅含 finishReason 或空签名壳的响应被放行为 200 content:[] 导致客户端空转重试；
+	// 豁免极小 max_tokens（<=256）连通性/预检探测因隐藏思考耗尽触发的 MAX_TOKENS。
+	if !hasSubstantiveClaudeResponseContent(claudeResp) && !isTinyMaxTokensProbeExhausted(meta.finishReason, agUsage, maxOutputTokens) {
+		logger.LegacyPrintf(
+			"service.antigravity_gateway",
+			"[antigravity-Forward] warning: empty substantive response (claude non-stream): finish_reason=%s block_reason=%s input=%d output=%d, triggering failover",
+			meta.finishReason,
+			meta.blockReason,
+			agUsage.InputTokens,
+			agUsage.OutputTokens,
+		)
+		return nil, nil, newAntigravityEmptyStreamFailoverErrorWithContext(
+			meta.finishReason,
+			meta.blockReason,
+			seenLines,
+			meta.promptTokenCount(),
+			reqBodyBytes,
+			time.Since(startTime),
+		)
+	}
+
+	if firstTokenMs == nil {
+		ms := int(time.Since(startTime).Milliseconds())
+		firstTokenMs = &ms
 	}
 
 	// 转换为 service.ClaudeUsage
@@ -964,8 +1268,12 @@ returnResponse:
 
 // handleClaudeStreamToNonStreaming 收集上游流式响应，转换为 Claude 非流式格式返回
 // 用于处理客户端非流式请求但上游只支持流式的情况
-func (s *AntigravityGatewayService) handleClaudeStreamToNonStreaming(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string) (*antigravityStreamResult, error) {
-	claudeResp, streamRes, err := s.collectClaudeStreamResponse(c, resp, startTime, originalModel)
+func (s *AntigravityGatewayService) handleClaudeStreamToNonStreaming(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string, maxOutputTokens int) (*antigravityStreamResult, error) {
+	return s.handleClaudeStreamToNonStreamingWithBytes(c, resp, startTime, originalModel, maxOutputTokens, 0)
+}
+
+func (s *AntigravityGatewayService) handleClaudeStreamToNonStreamingWithBytes(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string, maxOutputTokens, reqBodyBytes int) (*antigravityStreamResult, error) {
+	claudeResp, streamRes, err := s.collectClaudeStreamResponseWithBytes(c, resp, startTime, originalModel, maxOutputTokens, reqBodyBytes)
 	if err != nil {
 		var failoverErr *UpstreamFailoverError
 		if errors.As(err, &failoverErr) {
@@ -994,18 +1302,17 @@ func (s *AntigravityGatewayService) handleClaudeStreamToNonStreaming(c *gin.Cont
 
 // handleClaudeStreamingResponse 处理 Claude 流式响应（Gemini SSE → Claude SSE 转换）
 func (s *AntigravityGatewayService) handleClaudeStreamingResponse(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string) (*antigravityStreamResult, error) {
-	c.Header("Content-Type", "text/event-stream")
-	c.Header("Cache-Control", "no-cache")
-	c.Header("Connection", "keep-alive")
-	c.Header("X-Accel-Buffering", "no")
-	c.Status(http.StatusOK)
+	return s.handleClaudeStreamingResponseWithBytes(c, resp, startTime, originalModel, 0)
+}
 
+func (s *AntigravityGatewayService) handleClaudeStreamingResponseWithBytes(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string, reqBodyBytes int) (*antigravityStreamResult, error) {
 	flusher, ok := c.Writer.(http.Flusher)
 	if !ok {
 		return nil, errors.New("streaming not supported")
 	}
 
 	processor := antigravity.NewStreamingProcessor(originalModel)
+	streamBuf := newAntigravityClaudeStreamBufferWithBytes(reqBodyBytes)
 	var firstTokenMs *int
 	// 使用 Scanner 并限制单行大小，避免 ReadString 无上限导致 OOM
 	scanner := bufio.NewScanner(resp.Body)
@@ -1098,6 +1405,13 @@ func (s *AntigravityGatewayService) handleClaudeStreamingResponse(c *gin.Context
 	lastDataAt := time.Now()
 
 	cw := newAntigravityClientWriter(c.Writer, flusher, "antigravity claude")
+	cw.beforeFirstWrite = func() {
+		c.Header("Content-Type", "text/event-stream")
+		c.Header("Cache-Control", "no-cache")
+		c.Header("Connection", "keep-alive")
+		c.Header("X-Accel-Buffering", "no")
+		c.Status(http.StatusOK)
+	}
 
 	// 仅发送一次错误事件，避免多次写入导致协议混乱
 	errorEventSent := false
@@ -1106,6 +1420,8 @@ func (s *AntigravityGatewayService) handleClaudeStreamingResponse(c *gin.Context
 			return
 		}
 		errorEventSent = true
+		cw.prepareFirstWrite()
+		MarkResponseCommitted(c)
 		_, _ = fmt.Fprintf(c.Writer, "event: error\ndata: {\"error\":\"%s\"}\n\n", reason)
 		flusher.Flush()
 	}
@@ -1123,21 +1439,7 @@ func (s *AntigravityGatewayService) handleClaudeStreamingResponse(c *gin.Context
 				queueBudget.release(len(ev.line))
 			}
 			if !ok {
-				// 上游完成，发送结束事件
-				finalEvents, agUsage := processor.Finish()
-				if len(finalEvents) > 0 {
-					cw.Write(finalEvents)
-				} else if !processor.MessageStartSent() && !cw.Disconnected() {
-					// 整个流未收到任何可解析的上游数据（全部 SSE 行均无法被 JSON 解析），
-					// 触发 failover 在同账号重试，避免向客户端发出缺少 message_start 的残缺流
-					logger.LegacyPrintf("service.antigravity_gateway", "[antigravity-Claude-Stream] empty stream response (no valid events parsed), triggering failover")
-					return nil, &UpstreamFailoverError{
-						StatusCode:             http.StatusBadGateway,
-						ResponseBody:           []byte(`{"error":"empty stream response from upstream"}`),
-						RetryableOnSameAccount: true,
-					}
-				}
-				return &antigravityStreamResult{usage: convertUsage(agUsage), firstTokenMs: firstTokenMs, clientDisconnect: cw.Disconnected()}, nil
+				return streamBuf.Finish(cw, processor, startTime, &firstTokenMs, convertUsage, sendErrorEvent)
 			}
 			if ev.err != nil {
 				if disconnect, handled := handleStreamReadError(ev.err, cw.Disconnected(), "antigravity claude"); handled {
@@ -1156,14 +1458,15 @@ func (s *AntigravityGatewayService) handleClaudeStreamingResponse(c *gin.Context
 			s.observeAntigravityGeminiSSELine(c, ev.line)
 
 			// 处理 SSE 行，转换为 Claude 格式
-			claudeEvents := processor.ProcessLine(strings.TrimRight(ev.line, "\r\n"))
-			if len(claudeEvents) > 0 {
+			trimmedLine := strings.TrimRight(ev.line, "\r\n")
+			streamBuf.ObserveRawLine(trimmedLine)
+			claudeEvents := processor.ProcessLine(trimmedLine)
+			streamBuf.WriteEvents(cw, processor, claudeEvents, func() {
 				if firstTokenMs == nil {
 					ms := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &ms
 				}
-				cw.Write(claudeEvents)
-			}
+			})
 
 		case <-intervalCh:
 			lastRead := time.Unix(0, atomic.LoadInt64(&lastReadAt))
@@ -1182,12 +1485,12 @@ func (s *AntigravityGatewayService) handleClaudeStreamingResponse(c *gin.Context
 			if cw.Disconnected() {
 				continue
 			}
-			if time.Since(lastDataAt) < keepaliveInterval {
+			if !streamBuf.ShouldSendKeepalive(time.Now(), startTime, lastDataAt, keepaliveInterval) {
 				continue
 			}
 			// SSE ping 事件：Anthropic 原生格式，客户端会正确处理，
 			// 同时保持连接活跃防止 Cloudflare Tunnel 等代理断开
-			if !cw.Fprintf("event: ping\ndata: {\"type\": \"ping\"}\n\n") {
+			if !streamBuf.SendKeepalive(cw) {
 				logger.LegacyPrintf("service.antigravity_gateway", "Client disconnected during keepalive ping (antigravity claude), continuing to drain upstream for billing")
 				continue
 			}
